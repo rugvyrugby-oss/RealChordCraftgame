@@ -28,7 +28,7 @@ const PRICING_PLANS = [
     period: "/mo",
     cta: "Start Monthly",
     note: null,
-    checkoutUrl: null, // e.g. "https://buy.stripe.com/your-monthly-link"
+    checkoutUrl: "https://buy.stripe.com/test_cNi7sM8JLd743ObgJX04800", // TEST link: swap for the live one at launch
   },
   {
     id: "annual",
@@ -571,6 +571,27 @@ const hashText = async (text) => {
     .join("");
 };
 
+// ── Stripe Pro check ────────────────────────────────────────────────────────
+// Asks netlify/functions/verify-pro.js whether a checkout session or a saved
+// Pro code (Stripe subscription id) is an active subscription.
+// `checked` is false when we couldn't reach the server, so a network blip
+// never wipes someone's saved code.
+const PRO_CODE_KEY = "pro_code";
+const checkPro = async (body) => {
+  try {
+    const res = await fetch("/.netlify/functions/verify-pro", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) return { pro: false, code: null, checked: res.status < 500 };
+    const data = await res.json();
+    return { pro: !!data.pro, code: data.code || null, checked: true };
+  } catch {
+    return { pro: false, code: null, checked: false };
+  }
+};
+
 // ── localStorage helpers ────────────────────────────────────────────────────
 const todayKey = () => {
   const d = new Date();
@@ -977,7 +998,7 @@ export default function ChordApp() {
   const [showSettings, setShowSettings] = useState(false);
   const [proHeadline, setProHeadline] = useState("Unlock everything");
   const [proSubhead, setProSubhead] = useState(
-    "Pro launches soon. Be the first to know."
+    "Every tone, unlimited saves, and way more generations."
   );
   const [shareUrl, setShareUrl] = useState("");
   const [isPro, setIsPro] = useState(false);
@@ -1165,6 +1186,84 @@ const rhodes = new Tone.PolySynth(Tone.FMSynth, {
     // Also catch the phrase being pasted into an already-open tab
     window.addEventListener("hashchange", checkHash);
     return () => window.removeEventListener("hashchange", checkHash);
+  }, []);
+
+  // ── Stripe Pro: unlock after checkout, re-check the saved code each visit ──
+  const unlockPro = (code) => {
+    setIsPro(true);
+    setUsageLeft(PRO_DAILY_LIMIT - getUsage());
+    try {
+      localStorage.setItem(PRO_CODE_KEY, code);
+    } catch {}
+  };
+  const showProCode = () => {
+    let code = null;
+    try {
+      code = localStorage.getItem(PRO_CODE_KEY);
+    } catch {}
+    if (code) {
+      window.prompt(
+        "You're on ChordCraft Pro. Your Pro code (copy it and keep it somewhere safe; you need it to use Pro on another device):",
+        code
+      );
+    } else {
+      alert("Pro is unlocked on this device.");
+    }
+  };
+  const enterProCode = async () => {
+    const code = (window.prompt("Paste your Pro code (starts with sub_):") || "").trim();
+    if (!code) return;
+    const r = await checkPro({ code });
+    if (r.pro) {
+      unlockPro(code);
+      setShowPro(false);
+      alert("Pro unlocked on this device. Enjoy!");
+    } else if (!r.checked) {
+      alert("Couldn't reach the server. Check your connection and try again.");
+    } else {
+      alert("That code isn't an active Pro subscription.");
+    }
+  };
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const sessionId = params.get("session_id");
+    if (sessionId) {
+      // Just came back from Stripe checkout
+      window.history.replaceState(
+        null,
+        "",
+        window.location.pathname + window.location.hash
+      );
+      checkPro({ session_id: sessionId }).then((r) => {
+        if (r.pro && r.code) {
+          unlockPro(r.code);
+          window.prompt(
+            "Welcome to ChordCraft Pro! Here's your Pro code. Copy it and keep it somewhere safe; you need it to use Pro on another device:",
+            r.code
+          );
+        } else {
+          alert(
+            "We couldn't confirm your payment yet. Refresh the page in a minute. If it still doesn't work, get in touch and we'll sort it out."
+          );
+        }
+      });
+      return;
+    }
+    let saved = null;
+    try {
+      saved = localStorage.getItem(PRO_CODE_KEY);
+    } catch {}
+    if (!saved) return;
+    checkPro({ code: saved }).then((r) => {
+      if (r.pro) {
+        unlockPro(saved);
+      } else if (r.checked) {
+        // Subscription cancelled or ended
+        try {
+          localStorage.removeItem(PRO_CODE_KEY);
+        } catch {}
+      }
+    });
   }, []);
 
   // ── Load shared progression from URL hash ─────────────────────────────────
@@ -2512,7 +2611,7 @@ const rhodes = new Tone.PolySynth(Tone.FMSynth, {
                       } else {
                         // No Stripe link yet — fall back to email signup
                         alert(
-                          "Checkout launching soon! Drop your email below and we'll notify you the moment Pro goes live."
+                          "This plan is coming soon. Monthly is available now!"
                         );
                       }
                     }}
@@ -2533,14 +2632,16 @@ const rhodes = new Tone.PolySynth(Tone.FMSynth, {
                 lineHeight: 1.5,
               }}
             >
-              Checkout via Stripe when Pro launches · Cancel anytime · 7-day
+              Secure checkout via Stripe · Cancel anytime · 7-day
               money-back guarantee
             </div>
 
-            <EmailCapture
-              source="pro_modal"
-              accent="linear-gradient(135deg, #6366f1 0%, #a78bfa 100%)"
-            />
+            <button
+              style={{ ...S.ghostBtn, width: "100%" }}
+              onClick={enterProCode}
+            >
+              Already Pro? Enter your Pro code
+            </button>
           </div>
         </div>
       )}
@@ -2596,7 +2697,7 @@ const rhodes = new Tone.PolySynth(Tone.FMSynth, {
                   );
                 }}
               >
-                Get notified about Pro
+                See Pro
               </button>
             </div>
           </div>
@@ -2827,10 +2928,12 @@ const rhodes = new Tone.PolySynth(Tone.FMSynth, {
           <button
             style={S.proBtn}
             onClick={() =>
-              openProModal(
-                "Unlock everything",
-                "Pro launches soon. Be the first to know."
-              )
+              isPro
+                ? showProCode()
+                : openProModal(
+                    "Unlock everything",
+                    "Every tone, unlimited saves, and way more generations."
+                  )
             }
           >
             <Icon name="zap" size={13} /> Pro
@@ -3257,7 +3360,7 @@ const rhodes = new Tone.PolySynth(Tone.FMSynth, {
                           ? setActiveTone(t.id)
                           : openProModal(
                               "Unlock the full sound palette",
-                              "Rhodes, Pad, and Pluck tones are coming with Pro."
+                              "Rhodes, Pad, and Pluck tones come with Pro."
                             )
                       }
                     >
