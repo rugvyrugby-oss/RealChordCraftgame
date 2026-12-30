@@ -12,9 +12,16 @@
 // offsets) are duplicated from src/App.tsx, which still needs them to
 // validate responses. If you change one side, change the other.
 
-const MODEL = "claude-sonnet-4-5";
+const { createHash } = require("crypto");
 
-const MAX_TOKENS = { generate: 1000, variations: 2500, mutation: 800 };
+// Claude Sonnet 4.5 was retired on 30 Nov 2026 (calls to it now fail).
+// If chords ever stop generating again, check this model's status first:
+// https://platform.claude.com/docs/en/about-claude/model-deprecations
+const MODEL = "claude-sonnet-5-6";
+
+// The model's private thinking counts toward these limits, so they are much
+// higher than the JSON itself needs. They are ceilings, not targets.
+const MAX_TOKENS = { generate: 4000, long: 6000, variations: 8000, mutation: 3000 };
 
 // ── Rate limiting ───────────────────────────────────────────────────────────
 // In-memory, per warm function container — best-effort, not bulletproof
@@ -262,6 +269,66 @@ Random variation seed: ${Date.now()}`;
   return { system: SYSTEM_PROMPT, message };
 };
 
+// 8 and 16-bar progressions (Pro). The client sends 2 or 4 four-bar sections;
+// one chord lasts one full bar. Chords come back as short strings
+// ("Cm9: C2 Eb4 G4 Bb4 D5") instead of objects, which keeps a 16-chord reply
+// about as fast and cheap as a 4-chord one. The client expands them.
+const LONG_SYSTEM = `You are a professional music producer writing a longer chord progression, one chord per bar, in 4/4. Respond ONLY with a JSON object, no markdown, no extra text, in exactly this shape:
+{"title":"night drive","style":"lofi","vibe":"chill late night","genre":"lo-fi hip hop","theory":"Cm9 is home. The second half lifts to Abmaj7 before G7 pulls it back.","chords":["Cm9: C2 Eb4 G4 Bb4 D5","Abmaj7: Ab2 C4 Eb4 G4"]}
+"chords" is a list of strings, one per bar, each "ChordName: notes from lowest to highest".
+
+RULES:
+- The user message gives a REQUIRED bar-by-bar plan with the exact root of every bar. Follow it exactly: same number of chords, same order, and each chord's lowest note is the given root. You choose the qualities, extensions and voicings.
+- VOICING: root alone at the bottom (octave 2), no notes in octave 3, then the 3rd, 7th, 9th or 11th stacked in C4-C5 (E5 at the very top if needed). Max 5 notes. Only notes that belong to the chord.
+- Use 7ths and 9ths instead of plain triads unless the tempo guidance says to keep it sparse. NEVER use altered tensions (#11, b9, #9, b13, #5) unless the user asks for jazz.
+- VOICE LEADING: from every bar to the next, keep common tones in place and move the other upper voices by step. This includes the joins between sections, and the last bar back to bar 1, because it loops. The top note across the whole thing should sound like a slow melody.
+- SHAPE: it must feel like a journey, not the same four bars copied. When a section returns, keep its roots but change some extensions or the top notes. The bridge should feel like it goes somewhere new. The final section should feel like the biggest arrival.
+- SPELLING: flats in flat keys, sharps in sharp keys. NEVER use B#, E#, Cb, Fb or double accidentals.
+- "style" must be ONE of: lofi, soul, cinematic, house, jazz, rnb, ambient, trap, Middle eastern, pop.
+- "title": 1-3 plain lowercase words. "vibe": 3-5 plain words. "theory": max 2 short sentences in casual producer talk about how the sections differ. NEVER use these words: dreamy, shimmer, warmth, evocative, lush, nostalgic, atmospheric, ethereal, soulful, captivating, melancholic.`;
+
+const LONG_SECTION_NAMES = {
+  2: ["A (home)", "B (answer, turns back to bar 1)"],
+  4: ["A (home)", "B (answer)", "A again (same roots, fresh voicings)", "C (final lift, turns back to bar 1)"],
+};
+
+const buildLong = (body) => {
+  const prompt = cleanStr(body.prompt, 600, "prompt", { required: true });
+  const bpm = cleanBpm(body.bpm);
+  const { key, tonality } = cleanKey(body.key);
+  if (!Array.isArray(body.sections) || (body.sections.length !== 2 && body.sections.length !== 4))
+    throw new BadRequest('"sections" must be 2 or 4 four-bar sections');
+  const sections = body.sections.map((s) => cleanSkeleton(s, "sections[]"));
+  const feedback = cleanStr(body.feedback, 800, "feedback");
+  const bars = sections.length * 4;
+  const g = bpmDirective(bpm);
+  const plan = sections
+    .map((sec, si) => {
+      const roots = skeletonRoots(key, sec);
+      const lines = sec.map(
+        (tok, i) =>
+          `  Bar ${si * 4 + i + 1}: ${tok}, root ${roots[i]} (lowest note ${roots[i]}2). Typical quality: ${RN_QUALITY[tonality][tok] || "your choice"}.`
+      );
+      return `Section ${LONG_SECTION_NAMES[sections.length][si]}:\n${lines.join("\n")}`;
+    })
+    .join("\n");
+  const feedbackBlock = feedback
+    ? `\n\nYOUR PREVIOUS ATTEMPT WAS REJECTED for these violations: ${feedback}. Follow the plan EXACTLY this time.`
+    : "";
+  const message = `${prompt}
+
+Key: ${key}. Tempo: ${bpm} BPM (${g.band}).
+- Style must be one of: ${g.styles}. Pick whichever best fits the vibe.
+- Voicing feel for this tempo: ${g.voicing}
+- Top-voice motion: ${g.motion}
+
+REQUIRED PLAN: exactly ${bars} chords, one per bar:
+${plan}${feedbackBlock}
+
+Random variation seed: ${Date.now()}`;
+  return { system: LONG_SYSTEM, message };
+};
+
 const buildVariations = (body) => {
   const prompt = cleanStr(body.prompt, 600, "prompt", { required: true });
   const bpm = cleanBpm(body.bpm);
@@ -305,7 +372,7 @@ The user's current progression (do NOT reproduce it — these are alternatives):
 const buildMutation = (body) => {
   const bpm = cleanBpm(body.bpm);
   const { key } = cleanKey(body.key);
-  const chordNames = cleanChordNames(body.chordNames, "chordNames", { min: 2, max: 8 });
+  const chordNames = cleanChordNames(body.chordNames, "chordNames", { min: 2, max: 16 });
   const slotIdx = Math.round(Number(body.slotIdx));
   if (!Number.isFinite(slotIdx) || slotIdx < 0 || slotIdx >= chordNames.length)
     throw new BadRequest('"slotIdx" out of range');
@@ -320,19 +387,60 @@ const buildMutation = (body) => {
       ? 'HOME (tonic-family: I/Imaj7/Imaj9 in major, i/im7/im9 in minor). function="tonic". Do NOT return a ii, iii, IV, V, or vii° — that would break the progression\'s opening.'
       : slotIdx === chordNames.length - 1
       ? `RETURN — chord 1 of the loop is ${first}, so your replacement must lead cleanly back into it: either V/V7 resolving down a 5th, a plagal/modal chord (IV, iv, bVII, bVI) landing on it by step or common tone, or a chord sharing ≥ 2 pitch classes with it. Its function should be "dominant" or "subdominant". Never a hanging ii or iii.`
+      : chordNames.length > 4 && slotIdx % 4 === 3
+      ? `END OF A SECTION: it must pull smoothly into ${chordNames[slotIdx + 1]}, the chord that opens the next section. Do not duplicate that chord's root.`
+      : chordNames.length > 4
+      ? "PASSING through the middle of a longer progression: stay in key and connect the chord before it to the chord after it. Do not duplicate either neighbour's root."
       : slotIdx === 1
       ? "MOVE (leaves home but stays in key: IV, ii, iii, vi, bVII, bVI). Do not duplicate chord 1's root."
       : "BUILD (pre-dominant or dominant tension pulling into chord 4: ii, IV, iv, V7/x, bVII).";
   const system = `You generate 3 ALTERNATIVE single chords for one slot in a progression. Return ONLY a JSON ARRAY of 3 chord objects: [{"name":"...","duration":1,"notes":["..."],"function":"...","romanNumeral":"..."}, ×3]
 Key: ${key} (stay in this key — no modulations). Tempo: ${bpm} BPM (${mutGuide.band}). Surrounding chords: ${context} — the [?] slot is what you're replacing. Original chord there was ${original}.
 SLOT ROLE (mandatory): this slot's job in the progression is ${slotRole}
-VOICE LEADING: the replacement must connect to its neighbors by common tone or single step in the upper voices — no leaps. Check both ${slotIdx > 0 ? `chord ${slotIdx} → your chord` : "wraparound: chord 4 → your chord (loop point)"} and ${slotIdx < chordNames.length - 1 ? `your chord → chord ${slotIdx + 2}` : `your chord → chord 1 (loop point: ${first})`}.
+VOICE LEADING: the replacement must connect to its neighbors by common tone or single step in the upper voices — no leaps. Check both ${slotIdx > 0 ? `chord ${slotIdx} → your chord` : `wraparound: chord ${chordNames.length} → your chord (loop point)`} and ${slotIdx < chordNames.length - 1 ? `your chord → chord ${slotIdx + 2}` : `your chord → chord 1 (loop point: ${first})`}.
 Give 3 genuinely different musical choices — try modal interchange, secondary dominants, tritone subs, chromatic neighbors, but each must still satisfy the slot role and voice leading above. Voicing for this tempo: ${mutGuide.voicing} Duration: ${mutGuide.duration.includes("2 bars") ? "2" : mutGuide.duration.includes("0.5") ? "match surrounding chords" : "1"}. ${rejectedNote}`;
   return { system, message: "Replace the [?] chord." };
 };
 
+// ── Pro check ───────────────────────────────────────────────────────────────
+// 8 and 16-bar progressions are Pro only. The app hides them from free users,
+// but the browser can be tampered with, so the server checks as well: the
+// request must carry a Pro code whose Stripe subscription is active (or the
+// site owner's passphrase; only its SHA-256 hash is stored here).
+const OWNER_KEY_HASH = "45986754ce909762fb8fce2d00b192d37729ca1329d8784f1f106c48605297c5"; // same value as in src/App.tsx
+const ACTIVE_STATUSES = new Set(["active", "trialing", "past_due"]); // same as verify-pro.js
+const PRO_CACHE_MS = 10 * 60_000;
+const proCache = new Map(); // code -> time it was last confirmed active
+
+// Returns "yes", "no", or "unknown" (Stripe couldn't be reached)
+const checkPro = async (body) => {
+  if (typeof body.ownerKey === "string" && body.ownerKey) {
+    const hash = createHash("sha256").update(body.ownerKey.slice(0, 200)).digest("hex");
+    if (hash === OWNER_KEY_HASH) return "yes";
+  }
+  const code = typeof body.proCode === "string" ? body.proCode.trim() : "";
+  if (!/^sub_[A-Za-z0-9]+$/.test(code)) return "no";
+  if (Date.now() - (proCache.get(code) || 0) < PRO_CACHE_MS) return "yes";
+  if (!process.env.STRIPE_SECRET_KEY) return "unknown";
+  try {
+    const res = await fetch(`https://api.stripe.com/v1/subscriptions/${code}`, {
+      headers: { Authorization: "Bearer " + process.env.STRIPE_SECRET_KEY },
+    });
+    if (res.status === 404) return "no";
+    if (!res.ok) return "unknown";
+    const sub = await res.json();
+    if (!ACTIVE_STATUSES.has(sub.status)) return "no";
+    if (proCache.size > 5000) proCache.clear();
+    proCache.set(code, Date.now());
+    return "yes";
+  } catch {
+    return "unknown";
+  }
+};
+
 const BUILDERS = {
   generate: buildGenerate,
+  long: buildLong,
   variations: buildVariations,
   mutation: buildMutation,
 };
@@ -384,6 +492,14 @@ exports.handler = async (event) => {
     throw e;
   }
 
+  if (body.kind === "long") {
+    const pro = await checkPro(body);
+    if (pro === "no")
+      return json(403, { error: "8 and 16-bar progressions are part of ChordCraft Pro." });
+    if (pro === "unknown")
+      return json(503, { error: "Couldn't check your Pro subscription. Try again in a moment." });
+  }
+
   try {
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
@@ -395,7 +511,7 @@ exports.handler = async (event) => {
       body: JSON.stringify({
         model: MODEL,
         max_tokens: MAX_TOKENS[body.kind],
-        temperature: 1,
+        output_config: { effort: "low" }, // fastest setting: chords need speed
         system: req.system,
         messages: [{ role: "user", content: req.message }],
       }),
